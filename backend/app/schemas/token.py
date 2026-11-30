@@ -73,6 +73,9 @@ class TokenOut(BaseModel):
     effective_priority: str = "normal"
     priority_reason: str | None = None
     priority_review: str = "not_requested"
+    priority_proof_id: str | None = None
+    priority_proof_viewed_by: int | None = None
+    priority_proof_viewed_at: datetime | None = None
 
 
 class TokenPage(BaseModel):
@@ -88,6 +91,21 @@ class PublicTokenIssue(TokenCreate):
 
 class PriorityReview(BaseModel):
     decision: Literal["approve", "reject", "normal"]
+
+
+class PriorityProofUrlOut(BaseModel):
+    """Short-lived signed download URL for staff proof review."""
+
+    url: str
+    expires_in: int
+
+
+class PublicProofUploadOut(BaseModel):
+    """Minimal confirmation; never echoes proof ids or signed URLs."""
+
+    token_number: str
+    priority_review: str
+    message: str
 
 
 class PublicTicketOut(BaseModel):

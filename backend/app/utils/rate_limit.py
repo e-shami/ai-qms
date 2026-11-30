@@ -36,3 +36,6 @@ public_issue_limiter = SlidingWindowLimiter(
 public_lookup_limiter = SlidingWindowLimiter(
     settings.PUBLIC_LOOKUP_RATE_LIMIT, settings.PUBLIC_LOOKUP_RATE_WINDOW_SECONDS
 )
+public_proof_limiter = SlidingWindowLimiter(
+    settings.PUBLIC_PROOF_RATE_LIMIT, settings.PUBLIC_PROOF_RATE_WINDOW_SECONDS
+)

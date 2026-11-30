@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
-import { Copy, Printer, RefreshCw } from "lucide-react";
+import { Copy, Printer, RefreshCw, Upload } from "lucide-react";
 import toast from "react-hot-toast";
 
 import { Button } from "@/components/ui/button";
@@ -121,6 +121,22 @@ export default function TicketPage() {
         </CardHeader>
         <CardContent className="space-y-4 pt-6">
           <PublicPriority ticket={ticket} />
+          {ticket.requested_priority === "accessibility" && ticket.priority_review === "pending" && (
+            <div className="space-y-2 rounded-lg border bg-muted/40 p-3 text-left print:hidden">
+              <p className="text-sm font-medium">Accessibility proof required</p>
+              <p className="text-xs text-muted-foreground">
+                Upload proof so staff can review your priority request.
+              </p>
+              <Button
+                size="sm"
+                className="w-full"
+                render={<Link href={`/proof-upload?token=${encodeURIComponent(ticket.token_number)}&institution=${institutionId}`} />}
+              >
+                <Upload />
+                Upload proof
+              </Button>
+            </div>
+          )}
           <div className="grid grid-cols-3 gap-3 rounded-lg border bg-muted/40 p-4 text-center">
             <div>
               <p className="text-xs text-muted-foreground">Position</p>

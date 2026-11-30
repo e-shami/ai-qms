@@ -94,6 +94,7 @@ export function useInstitution() {
 export function useTokens(options?: {
   counterId?: number;
   status?: string;
+  q?: string;
   issuedFrom?: string;
   issuedTo?: string;
   limit?: number;
@@ -103,6 +104,7 @@ export function useTokens(options?: {
   const params = new URLSearchParams();
   if (options?.counterId) params.set("counter_id", String(options.counterId));
   if (options?.status) params.set("status", options.status);
+  if (options?.q) params.set("q", options.q);
   if (options?.issuedFrom) params.set("issued_from", options.issuedFrom);
   if (options?.issuedTo) params.set("issued_to", options.issuedTo);
   if (options?.limit) params.set("limit", String(options.limit));

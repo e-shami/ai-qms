@@ -87,8 +87,11 @@ export async function processJoinQueueFlow(
         await waClient.sendText(phone, 'Choose Normal, Elderly or Disability.');
         break;
       }
-      await updateSession(phone, { data: { priorityReason: textBody === 'priority_normal' ? undefined : textBody!.replace('priority_', '') as 'elderly' | 'disability', step: 3 } });
-      await waClient.sendText(phone, 'Enter your name (optional), or type "skip".');
+      const priorityReason = textBody === 'priority_normal' ? undefined : textBody!.replace('priority_', '') as 'elderly' | 'disability';
+      await updateSession(phone, { data: { priorityReason, step: 3 } });
+      await waClient.sendText(phone, priorityReason
+        ? 'Accessibility priority selected. Staff will approve your request when provided with proof. However, before that, enter your name (optional) or type "skip" to continue.'
+        : 'Enter your name (optional), or type "skip" to continue.');
       break;
     default:
       await updateSession(phone, { state: 'idle', data: { ...clearedIntake, flow: undefined, step: undefined } });
@@ -341,8 +344,12 @@ async function issueToken(phone: string, session: Awaited<ReturnType<typeof getS
     const position = token.position ?? 'N/A';
     const estWait = token.estimated_wait_min != null ? ` ~${token.estimated_wait_min} min` : '';
 
-    const webUrl = getEnv().PUBLIC_WEB_URL;
-    const trackingUrl = webUrl ? `${webUrl.replace(/\/$/, '')}/token/${encodeURIComponent(token.token_number)}?institution=${session.data.institutionId}` : undefined;
+    const webUrl = getEnv().PUBLIC_WEB_URL?.replace(/\/$/, '');
+    const trackingUrl = webUrl ? `${webUrl}/token/${encodeURIComponent(token.token_number)}?institution=${session.data.institutionId}` : undefined;
+    // Proof upload link for accessibility tokens: staff/admin must view proof before approval
+    const proofUploadUrl = webUrl && token.requested_priority === 'accessibility'
+      ? `${webUrl}/proof-upload?token=${encodeURIComponent(token.token_number)}&institution=${session.data.institutionId}`
+      : undefined;
 
     // Persist issuance before delivery so a send failure cannot leave Confirm active.
     await updateSession(phone, { state: 'in_queue', data: {
@@ -350,17 +357,39 @@ async function issueToken(phone: string, session: Awaited<ReturnType<typeof getS
       ...clearedIntake,
     } });
 
-    await waClient.sendText(
-      phone,
-      `${statusEmoji} Your token has been issued!\n\n` +
+    const summary =
       `🎫 Token: ${token.token_number}\n` +
       `🏢 Institution: ${session.data.institutionName}\n` +
       `🎯 Counter: ${session.data.counterName}\n` +
       `${priorityStatus(token)}\n` +
       `📍 Position: ${position}${estWait}\n` +
-      `⏰ Issued: ${new Date(token.issued_at).toLocaleString()}\n\n` +
-      (trackingUrl ? `Track live: ${trackingUrl}\n\n` : '') +
-      `Type "status" to check your position or "support" for help. Contact staff for cancellation.`
+      `⏰ Issued: ${new Date(token.issued_at).toLocaleString()}\n` +
+      (trackingUrl ? `\nTrack live: ${trackingUrl}\n` : '') +
+      `\nType "status" to check your position or "support" for help. Contact staff for cancellation.`;
+
+    // Accessibility tokens get a tappable button so the proof page opens in the
+    // browser instead of relying on a paste/click of a raw URL.
+    if (proofUploadUrl) {
+      try {
+        await waClient.sendCtaUrl(
+          phone,
+          summary,
+          proofUploadUrl,
+          'Upload proof',
+          `${statusEmoji} Your token has been issued!`,
+          'Staff must view proof before approval.'
+        );
+        return;
+      } catch (error) {
+        console.error('Proof button delivery failed; retrying with a text link');
+      }
+    }
+
+    await waClient.sendText(
+      phone,
+      proofUploadUrl
+        ? `${summary}\n\n📎 Proof upload: ${proofUploadUrl}\nStaff must view proof before approval.`
+        : summary
     );
 
   } catch (error) {

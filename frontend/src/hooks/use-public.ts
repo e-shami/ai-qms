@@ -114,6 +114,33 @@ export function useTicket(institutionId: number | null, tokenNumber: string | nu
   return { ticket, loading: !missingInput && ticket === null && error === null, error, reload: fetchTicket };
 }
 
+export interface PublicProofUploadResult {
+  token_number: string;
+  priority_review: string;
+  message: string;
+}
+
+/** Anonymous accessibility-proof upload, identity-checked by the backend. */
+export async function uploadPublicProof(payload: {
+  tokenNumber: string;
+  institutionId: number;
+  cnic?: string;
+  phone?: string;
+  file: File;
+}): Promise<PublicProofUploadResult> {
+  const form = new FormData();
+  form.append("institution_id", String(payload.institutionId));
+  if (payload.cnic) form.append("cnic", payload.cnic);
+  if (payload.phone) form.append("phone", payload.phone);
+  form.append("file", payload.file);
+  const res = await fetch(
+    `${API_BASE}/public/tokens/${encodeURIComponent(payload.tokenNumber)}/priority-proof`,
+    { method: "POST", body: form },
+  );
+  if (!res.ok) throw new Error(await apiErrorMessage(res, "Could not upload proof"));
+  return (await res.json()) as PublicProofUploadResult;
+}
+
 export async function issuePublicToken(payload: IntakePayload & {
   customer_cnic: string;
   referral_source: ReferralSource;

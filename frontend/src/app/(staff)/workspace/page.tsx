@@ -35,7 +35,7 @@ import { useQueue } from "@/hooks/use-queue";
 import { useWorkspace } from "@/hooks/use-workspace";
 import { useInstitution } from "@/hooks/use-resources";
 import { api } from "@/lib/api-client";
-import { PriorityReview } from "@/components/tokens/priority-review";
+import { PriorityReviewTrigger } from "@/components/tokens/priority-review";
 import { declineSchema, type DeclineFormValues } from "@/lib/validators";
 import type { Token } from "@/types";
 
@@ -306,7 +306,7 @@ export default function WorkspacePage() {
                       <PhoneCall />
                       Call
                     </Button>
-                    <PriorityReview token={token} hospital={institution?.type?.trim().toLowerCase() === "hospital"} disabled={busyAction !== null} onDone={reload} />
+                    <PriorityReviewTrigger token={token} hospital={institution?.type?.trim().toLowerCase() === "hospital"} disabled={busyAction !== null} onDone={reload} />
                   </CardContent>
                 </Card>
               </li>

@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     PUBLIC_ISSUE_RATE_WINDOW_SECONDS: int = 60
     PUBLIC_LOOKUP_RATE_LIMIT: int = 60
     PUBLIC_LOOKUP_RATE_WINDOW_SECONDS: int = 60
+    PUBLIC_PROOF_RATE_LIMIT: int = 10
+    PUBLIC_PROOF_RATE_WINDOW_SECONDS: int = 600
     PREDICT_DEFAULT_SERVICE_MIN: float = 5.0
     PREDICT_MIN_SERVICE_SAMPLES: int = 5
     INTERNAL_API_KEY: str = "your-internal-api-key-change-in-production"
@@ -34,6 +36,11 @@ class Settings(BaseSettings):
     WHATSAPP_COPY_TEMPLATE: str = ""
     WHATSAPP_COPY_LANGUAGE: str = ""
     WHATSAPP_BOT_NUMBER: str = ""
+
+    # Cloudinary proof upload settings
+    CLOUDINARY_CLOUD_NAME: str = ""
+    CLOUDINARY_API_KEY: str = ""
+    CLOUDINARY_API_SECRET: str = ""
 
 
 settings = Settings()

@@ -55,6 +55,8 @@ const SESSION_PREFIX = 'wa:session:';
 const SESSION_TTL_SECONDS = getEnv().SESSION_TTL_HOURS * 3600;
 
 let redis: Redis | null = null;
+let redisHealthy = true;
+const memorySessions = new Map<string, UserSession>();
 
 function getRedis(): Redis {
   if (!redis) {
@@ -67,23 +69,72 @@ function getRedis(): Redis {
   return redis;
 }
 
-export async function getSession(phone: string): Promise<UserSession> {
-  const redis = getRedis();
-  const key = `${SESSION_PREFIX}${phone}`;
-  const existing = await redis.get<UserSession>(key);
+type RedisResult<T> = { ok: true; value: T } | { ok: false };
 
-  if (existing) {
-    return existing;
+/**
+ * Upstash is the preferred store, but a dead/removed database must not take
+ * the whole bot down (every message reads a session). On the first failure we
+ * disable Redis for this process and keep sessions in memory instead.
+ */
+async function tryRedis<T>(operation: (client: Redis) => Promise<T>): Promise<RedisResult<T>> {
+  if (!redisHealthy) return { ok: false };
+  try {
+    return { ok: true, value: await operation(getRedis()) };
+  } catch (error) {
+    redisHealthy = false;
+    console.warn(
+      '⚠️  Session store unreachable — using in-memory sessions for this process. ' +
+        'Fix UPSTASH_REDIS_REST_URL/UPSTASH_REDIS_REST_TOKEN to restore restart-safe sessions.',
+      error instanceof Error ? error.message : error
+    );
+    return { ok: false };
   }
+}
 
-  const fresh: UserSession = {
-    phone,
-    state: 'idle',
-    data: {},
-    updatedAt: Date.now(),
-    createdAt: Date.now(),
-  };
-  await redis.set(key, fresh, { ex: SESSION_TTL_SECONDS });
+function freshSession(phone: string): UserSession {
+  const now = Date.now();
+  return { phone, state: 'idle', data: {}, updatedAt: now, createdAt: now };
+}
+
+function readMemory(key: string): UserSession | null {
+  const session = memorySessions.get(key);
+  if (!session) return null;
+  if (Date.now() - session.updatedAt > SESSION_TTL_SECONDS * 1000) {
+    memorySessions.delete(key);
+    return null;
+  }
+  return session;
+}
+
+async function readSession(
+  key: string
+): Promise<{ session: UserSession | null; redis: boolean }> {
+  const cached = await tryRedis((client) => client.get<UserSession>(key));
+  if (cached.ok) return { session: cached.value ?? null, redis: true };
+  return { session: readMemory(key), redis: false };
+}
+
+async function writeSession(
+  key: string,
+  session: UserSession,
+  toRedis: boolean
+): Promise<void> {
+  if (toRedis) {
+    const written = await tryRedis((client) =>
+      client.set(key, session, { ex: SESSION_TTL_SECONDS })
+    );
+    if (written.ok) return;
+  }
+  memorySessions.set(key, session);
+}
+
+export async function getSession(phone: string): Promise<UserSession> {
+  const key = `${SESSION_PREFIX}${phone}`;
+  const { session, redis: fromRedis } = await readSession(key);
+  if (session) return session;
+
+  const fresh = freshSession(phone);
+  await writeSession(key, fresh, fromRedis);
   return fresh;
 }
 
@@ -91,14 +142,13 @@ export async function updateSession(
   phone: string,
   updates: Partial<Pick<UserSession, 'state' | 'data'>> & { lastMessageId?: string }
 ): Promise<UserSession> {
-  const redis = getRedis();
   const key = `${SESSION_PREFIX}${phone}`;
-  const session = await getSession(phone);
+  const { session, redis: fromRedis } = await readSession(key);
 
   const updated: UserSession = {
-    ...session,
+    ...(session ?? freshSession(phone)),
     ...updates,
-    data: { ...session.data, ...updates.data },
+    data: { ...(session?.data ?? {}), ...updates.data },
     updatedAt: Date.now(),
   };
 
@@ -106,51 +156,70 @@ export async function updateSession(
     updated.data = { ...updated.data, lastMessageId: updates.lastMessageId };
   }
 
-  await redis.set(key, updated, { ex: SESSION_TTL_SECONDS });
+  await writeSession(key, updated, fromRedis);
   return updated;
 }
 
 export async function clearSession(phone: string): Promise<void> {
-  const redis = getRedis();
   const key = `${SESSION_PREFIX}${phone}`;
-  await redis.del(key);
+  memorySessions.delete(key);
+  await tryRedis((client) => client.del(key));
 }
 
 export async function resetSession(phone: string): Promise<UserSession> {
-  const redis = getRedis();
   const key = `${SESSION_PREFIX}${phone}`;
-
-  const fresh: UserSession = {
-    phone,
-    state: 'idle',
-    data: {},
-    updatedAt: Date.now(),
-    createdAt: Date.now(),
-  };
-  await redis.set(key, fresh, { ex: SESSION_TTL_SECONDS });
+  const fresh = freshSession(phone);
+  await writeSession(key, fresh, true);
   return fresh;
 }
 
-export async function cleanupExpiredSessions(): Promise<number> {
-  const redis = getRedis();
-  const pattern = `${SESSION_PREFIX}*`;
+function pruneMemory(): number {
   let cleaned = 0;
-
-  let cursor = 0;
-  do {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result: any = await redis.scan(cursor, { match: pattern, count: 100 });
-    cursor = result.cursor;
-    for (const key of result.keys) {
-      const session = await redis.get<UserSession>(key);
-      if (session && Date.now() - session.updatedAt > SESSION_TTL_SECONDS * 1000) {
-        await redis.del(key);
-        cleaned++;
-      }
+  for (const [key, session] of memorySessions) {
+    if (Date.now() - session.updatedAt > SESSION_TTL_SECONDS * 1000) {
+      memorySessions.delete(key);
+      cleaned++;
     }
-  } while (cursor !== 0);
-
+  }
   return cleaned;
+}
+
+export async function cleanupExpiredSessions(): Promise<number> {
+  let cleaned = pruneMemory();
+  const pattern = `${SESSION_PREFIX}*`;
+
+  const result = await tryRedis(async (client) => {
+    let removed = 0;
+    let cursor = 0;
+    do {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const page: any = await client.scan(cursor, { match: pattern, count: 100 });
+      cursor = page.cursor;
+      for (const key of page.keys) {
+        const session = await client.get<UserSession>(key);
+        if (session && Date.now() - session.updatedAt > SESSION_TTL_SECONDS * 1000) {
+          await client.del(key);
+          removed++;
+        }
+      }
+    } while (cursor !== 0);
+    return removed;
+  });
+
+  if (result.ok) cleaned += result.value;
+  return cleaned;
+}
+
+/** Verifies the configured session backend once at startup. */
+export async function checkSessionStore(): Promise<'redis' | 'memory'> {
+  const probeKey = `${SESSION_PREFIX}__probe__`;
+  const result = await tryRedis(async (client) => {
+    await client.set(probeKey, { at: Date.now() }, { ex: 60 });
+    const value = await client.get<unknown>(probeKey);
+    await client.del(probeKey);
+    return value !== null;
+  });
+  return result.ok && result.value ? 'redis' : 'memory';
 }
 
 export function extractPhoneFromMessage(message: WhatsAppMessage): string {

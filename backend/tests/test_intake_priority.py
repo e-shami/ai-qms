@@ -22,7 +22,7 @@ from app.api.v1 import bot, public, tokens
 from app.config import settings
 from app.database import Base, get_db
 from app.models import Counter, Institution, Personnel, Token, TokenStatus
-from app.services import queue_service, token_service
+from app.services import proof_service, queue_service, token_service
 from app.utils.rate_limit import SlidingWindowLimiter
 from app.main import private_validation_error, private_database_error
 from sqlalchemy.exc import SQLAlchemyError
@@ -52,6 +52,7 @@ class IntakePriorityTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(settings, "INTERNAL_API_KEY", "intake-test-key").start()
         patch.object(public, "public_issue_limiter", SlidingWindowLimiter(1000, 60)).start()
+        patch.object(public, "public_proof_limiter", SlidingWindowLimiter(1000, 60)).start()
         self.broadcast = patch.object(tokens, "broadcast_queue", new_callable=AsyncMock).start()
         with Session(self.engine) as db:
             db.add_all([Institution(id=1, name="Hospital", type="hospital"), Institution(id=2, name="Bank", type="bank")])
@@ -78,6 +79,15 @@ class IntakePriorityTests(unittest.TestCase):
 
     def review(self, id, decision="approve"):
         return self.client.post(f"/tokens/{id}/priority", json={"decision": decision})
+
+    def attach_proof(self, id, viewed_by=1):
+        """Simulate an uploaded proof already reviewed by the acting user."""
+        with Session(self.engine) as db:
+            token = db.get(Token, id)
+            token.priority_proof_id = f"priority-proofs/1/{id}.pdf"
+            token.priority_proof_viewed_by = viewed_by
+            token.priority_proof_viewed_at = datetime.now(timezone.utc)
+            db.commit()
 
     def test_strict_cnic_and_required_public_intake(self):
         for value in (None, 1234567890123, "123", "12345678901234", "１２３４５６７８９０１２３", "00000-0000000-1", "0000000000001\n"):
@@ -111,6 +121,8 @@ class IntakePriorityTests(unittest.TestCase):
                 token.issued_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
             db.commit()
             self.assertEqual([t.id for t in queue_service.snapshot(db, 1).counters[0].tokens], [1, 2, 3])
+        self.attach_proof(3)
+        self.attach_proof(2)
         self.assertEqual(self.review(3).status_code, 200)
         self.assertEqual(self.review(2).status_code, 200)
         self.broadcast.assert_awaited()
@@ -128,6 +140,7 @@ class IntakePriorityTests(unittest.TestCase):
         self.issue(requested_priority="accessibility", priority_reason="elderly")
         self.assertEqual(self.client.post("/tokens/2/call").status_code, 409)
         self.assertEqual(self.client.post("/tokens/1/call").status_code, 200)
+        self.attach_proof(2)
         self.assertEqual(self.review(2).status_code, 200)
         self.assertEqual(self.review(1).status_code, 409)
         self.assertEqual(self.client.post("/tokens/2/call").status_code, 409)
@@ -139,6 +152,7 @@ class IntakePriorityTests(unittest.TestCase):
     def test_reject_and_return_normal_restore_fifo(self):
         self.issue()
         self.issue(requested_priority="accessibility", priority_reason="disability")
+        self.attach_proof(2)
         for decision in ("reject", "normal"):
             self.assertEqual(self.review(2).json()["effective_priority"], "accessibility")
             out = self.review(2, decision).json()
@@ -156,6 +170,7 @@ class IntakePriorityTests(unittest.TestCase):
         with Session(self.engine) as db:
             db.add(Personnel(id=1, institution_id=1, user_id=1, name="Staff", is_active=True))
             db.commit()
+        self.attach_proof(1)
         self.assertEqual(self.review(1).status_code, 200)
         with Session(self.engine) as db:
             db.get(Personnel, 1).is_active = False
@@ -205,6 +220,7 @@ class IntakePriorityTests(unittest.TestCase):
         response = self.issue(requested_priority="accessibility", priority_reason="disability")
         self.assertEqual(response.json()["priority_review"], "pending")
         self.assertEqual(response.json()["effective_priority"], "normal")
+        self.attach_proof(1)
         self.broadcast.side_effect = RuntimeError("private broadcast failure")
         self.assertEqual(self.review(1).status_code, 200)
         ticket = self.client.get("/public/tokens/DES-0001?institution_id=1").json()
@@ -221,6 +237,96 @@ class IntakePriorityTests(unittest.TestCase):
         self.assertEqual(lookup.status_code, 200)
         for private in ("0000000000001", "disability", "priority_reason", "referral_source"):
             self.assertNotIn(private, lookup.text)
+
+    def test_approval_requires_proof_viewed_by_approver(self):
+        self.issue(requested_priority="accessibility", priority_reason="elderly")
+        response = self.review(1)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Proof upload required", response.json()["detail"])
+        with Session(self.engine) as db:
+            db.get(Token, 1).priority_proof_id = "priority-proofs/1/1.pdf"
+            db.commit()
+        self.assertEqual(self.review(1).status_code, 400)
+        self.attach_proof(1, viewed_by=2)
+        self.assertEqual(self.review(1).status_code, 400)
+        self.attach_proof(1, viewed_by=1)
+        self.assertEqual(self.review(1).status_code, 200)
+
+    def test_proof_upload_validates_type_and_size(self):
+        self.issue(requested_priority="accessibility", priority_reason="disability")
+        bad_type = self.client.post(
+            "/tokens/1/priority-proof/upload",
+            files={"file": ("proof.txt", b"hello", "text/plain")},
+        )
+        self.assertEqual(bad_type.status_code, 400)
+        too_big = self.client.post(
+            "/tokens/1/priority-proof/upload",
+            files={"file": ("proof.pdf", b"x" * (5 * 1024 * 1024 + 1), "application/pdf")},
+        )
+        self.assertEqual(too_big.status_code, 400)
+        with patch.object(proof_service, "configure"), patch.object(
+            proof_service.cloudinary.uploader, "upload",
+            return_value={"public_id": "priority-proofs/1/1.pdf"},
+        ):
+            ok = self.client.post(
+                "/tokens/1/priority-proof/upload",
+                files={"file": ("proof.pdf", b"%PDF-1.4", "application/pdf")},
+            )
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["priority_proof_id"], "priority-proofs/1/1.pdf")
+
+    def test_view_proof_returns_signed_url_and_unlocks_approval(self):
+        self.issue(requested_priority="accessibility", priority_reason="elderly")
+        self.attach_proof(1, viewed_by=None)
+        with patch.object(
+            proof_service, "signed_url", return_value="https://signed.example/proof"
+        ):
+            response = self.client.post("/tokens/1/priority-proof/view")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["url"], "https://signed.example/proof")
+        self.assertEqual(response.json()["expires_in"], 300)
+        with Session(self.engine) as db:
+            self.assertEqual(db.get(Token, 1).priority_proof_viewed_by, 1)
+        self.assertEqual(self.review(1).status_code, 200)
+
+    def test_public_proof_upload_checks_identity_and_priority(self):
+        self.issue(requested_priority="accessibility", priority_reason="elderly")
+        self.issue(
+            requested_priority="accessibility",
+            priority_reason="disability",
+            customer_cnic="0000000000002",
+            customer_phone="+15550000000",
+        )
+        self.issue()
+        files = {"file": ("proof.pdf", b"%PDF-1.4", "application/pdf")}
+        upload_path = "/public/tokens/{}/priority-proof"
+
+        def upload(token_number, data):
+            return self.client.post(
+                upload_path.format(token_number), data=data, files=files
+            )
+
+        with patch.object(proof_service, "configure"), patch.object(
+            proof_service.cloudinary.uploader, "upload",
+            return_value={"public_id": "priority-proofs/1/1.pdf"},
+        ) as cloud_upload:
+            wrong = upload("DES-0001", {"institution_id": "1", "cnic": "9999999999999"})
+            self.assertEqual(wrong.status_code, 404)
+            cloud_upload.assert_not_called()
+
+            by_cnic = upload("DES-0001", {"institution_id": "1", "cnic": "0000000000001"})
+            self.assertEqual(by_cnic.status_code, 200, by_cnic.text)
+            self.assertEqual(by_cnic.json()["priority_review"], "pending")
+
+            by_phone = upload("DES-0002", {"institution_id": "1", "phone": "+1 (555) 000-0000"})
+            self.assertEqual(by_phone.status_code, 200, by_phone.text)
+
+            normal = upload("DES-0003", {"institution_id": "1", "cnic": "0000000000001"})
+            self.assertEqual(normal.status_code, 409)
+        with Session(self.engine) as db:
+            first = db.get(Token, 1)
+            self.assertEqual(first.priority_proof_id, "priority-proofs/1/1.pdf")
+            self.assertIsNone(first.priority_proof_viewed_by)
 
     def test_review_rejects_bank_terminal_and_unrequested_approval(self):
         self.issue()
@@ -247,6 +353,24 @@ class IntakePriorityTests(unittest.TestCase):
             self.assertEqual(response.status_code, 500)
             self.assertNotIn("0000000000001", response.text + str(logs.output))
             self.assertNotIn("private organization", response.text + str(logs.output))
+
+    def test_token_search_is_scoped_and_escapes_wildcards(self):
+        self.assertEqual(self.issue().status_code, 201)
+        self.assertEqual(self.issue(customer_name="Ayesha Khan").status_code, 201)
+        self.assertEqual(self.issue(customer_phone="+923001112223").status_code, 201)
+
+        def numbers(**params):
+            response = self.client.get("/tokens", params=params)
+            self.assertEqual(response.status_code, 200, response.text)
+            return [item["token_number"] for item in response.json()["items"]]
+
+        self.assertEqual(numbers(q="DES-0002"), ["DES-0002"])
+        self.assertEqual(numbers(q="ayesha"), ["DES-0002"])
+        self.assertEqual(numbers(q="923001112223"), ["DES-0003"])
+        # A LIKE wildcard must be matched literally, not as "everything".
+        self.assertEqual(numbers(q="%"), [])
+        self.user.institution_id = 2
+        self.assertEqual(numbers(q="DES"), [])
 
     def test_issuance_number_survives_gaps(self):
         for _ in range(3):

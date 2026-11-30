@@ -4,8 +4,9 @@ Institutions opt in to public visibility by being `is_active`; only
 active counters are listed. Token lookups return PII-free tickets.
 """
 import logging
+import re
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,17 +14,46 @@ from app.database import get_db
 from app.models import Counter, Institution, Token
 from app.schemas.counter import PublicCounterOut
 from app.schemas.institution import PublicInstitutionOut
-from app.schemas.token import PublicTokenIssue, PublicTicketOut
-from app.services import token_service
+from app.schemas.token import (
+    PublicProofUploadOut,
+    PublicTicketOut,
+    PublicTokenIssue,
+)
+from app.services import proof_service, token_service
 from app.services.broadcast import broadcast_queue
 from app.services.token_copy import notify_token_copy
-from app.utils.rate_limit import public_issue_limiter, public_lookup_limiter
+from app.utils.rate_limit import (
+    public_issue_limiter,
+    public_lookup_limiter,
+    public_proof_limiter,
+)
 
 router = APIRouter(prefix="/public", tags=["public"])
 
 
 def _client_key(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+def _digits(value: str | None) -> str:
+    return re.sub(r"\D", "", value or "")
+
+
+def _identity_matches(token: Token, cnic: str | None, phone: str | None) -> bool:
+    """The uploader must know the 13-digit CNIC or the intake phone number."""
+    cnic_digits = _digits(cnic)
+    if (
+        len(cnic_digits) == 13
+        and token.customer_cnic
+        and cnic_digits == _digits(token.customer_cnic)
+    ):
+        return True
+    phone_digits = _digits(phone)
+    return bool(
+        len(phone_digits) >= 7
+        and token.customer_phone
+        and phone_digits == _digits(token.customer_phone)
+    )
 
 
 def _active_institution(db: Session, institution_id: int) -> Institution:
@@ -138,3 +168,77 @@ def get_public_token(
     if token is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
     return token_service.build_public_ticket(db, token)
+
+
+@router.post(
+    "/tokens/{token_number}/priority-proof",
+    response_model=PublicProofUploadOut,
+)
+async def upload_public_priority_proof(
+    token_number: str,
+    request: Request,
+    institution_id: int = Form(...),
+    file: UploadFile = File(...),
+    cnic: str | None = Form(default=None),
+    phone: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+) -> PublicProofUploadOut:
+    """Anonymous proof upload for an accessibility token, identity-checked."""
+    if not public_proof_limiter.allow(_client_key(request)):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests, try again later",
+        )
+    _active_institution(db, institution_id)
+    token = (
+        db.execute(
+            select(Token)
+            .where(
+                Token.institution_id == institution_id,
+                Token.token_number == token_number,
+            )
+            .order_by(Token.issued_at.desc(), Token.id.desc())
+        )
+        .scalars()
+        .first()
+    )
+    # One generic response so the endpoint cannot be used to probe tokens.
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Token not found or verification details do not match",
+    )
+    if token is None or not _identity_matches(token, cnic, phone):
+        raise not_found
+    if token.requested_priority != "accessibility":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This token did not request accessibility priority",
+        )
+    if token.priority_review != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Priority review is already complete for this token",
+        )
+
+    proof_id = proof_service.upload(
+        await proof_service.read_contents(file),
+        file.filename or "proof",
+        institution_id,
+        token.id,
+    )
+    token.priority_proof_id = proof_id
+    # A replacement proof must be viewed again before approval.
+    token.priority_proof_viewed_by = None
+    token.priority_proof_viewed_at = None
+    db.commit()
+    try:
+        await broadcast_queue(db, institution_id)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Queue broadcast failed after proof upload"
+        )
+    return PublicProofUploadOut(
+        token_number=token.token_number,
+        priority_review=token.priority_review,
+        message="Proof uploaded. Staff will verify it before priority approval.",
+    )

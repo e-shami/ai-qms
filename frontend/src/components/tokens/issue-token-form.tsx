@@ -38,18 +38,24 @@ export function IssueTokenForm({
   counters,
   onIssued,
   onError,
+  bare = false,
 }: {
   counters: Counter[];
   onIssued?: (token: Token) => void;
   onError?: (message: string | null) => void;
+  /** Render without the card chrome, for use inside a dialog. */
+  bare?: boolean;
 }) {
   const [predData, setPredData] = useState<{ counterId: string; pred: WaitPrediction } | null>(
     null
   );
   const [copyResult, setCopyResult] = useState<string | null>(null);
   const [intake, setIntake] = useState(emptyIntake);
+  const [proofFile, setProofFile] = useState<File | null>(null);
   const issuing = useRef(false);
   const { institution, error: institutionError } = useInstitution();
+  const isHospital = institution?.type?.trim().toLowerCase() === "hospital";
+  const isAccessibility = isHospital && !!intake.priority_reason;
 
   const {
     register,
@@ -92,20 +98,40 @@ export function IssueTokenForm({
       if (!activeCounters.some((counter) => counter.id === Number(values.counterId))) {
         throw new Error("Select an active counter");
       }
+      if (isAccessibility) {
+        if (!proofFile) {
+          throw new Error("Attach the accessibility proof (PDF, JPG or PNG, max 5 MB)");
+        }
+        if (proofFile.size > 5 * 1024 * 1024) {
+          throw new Error("Proof file is larger than 5 MB");
+        }
+      }
       const token = await api.post<Token & { notification?: { status: string } }>("/tokens", {
-        ...intakePayload(intake, false, institution?.type?.trim().toLowerCase() === "hospital"),
+        ...intakePayload(intake, false, isHospital),
         counter_id: Number(values.counterId),
         customer_name: values.customerName || null,
         customer_phone: values.customerPhone || null,
         whatsapp_copy: values.whatsappCopy,
       });
       toast.success(`Token ${token.token_number} issued`);
+      if (isAccessibility && proofFile) {
+        const form = new FormData();
+        form.append("file", proofFile);
+        try {
+          await api.upload<Token>(`/tokens/${token.id}/priority-proof/upload`, form);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Proof upload failed";
+          onError?.(`Token ${token.token_number} issued, but proof upload failed: ${message}`);
+          toast.error(message);
+        }
+      }
       setCopyResult(!values.whatsappCopy ? null : token.notification?.status === "accepted"
         ? `Token ${token.token_number} issued. WhatsApp accepted the copy; delivery is not confirmed.`
         : `Token ${token.token_number} issued. WhatsApp copy ${!token.notification || token.notification.status === "unknown" ? "status is unknown" : "was not sent"}. Keep the ticket; do not issue another token to retry delivery.`);
       reset({ counterId: values.counterId, customerName: "", customerPhone: "", whatsappCopy: false });
       onIssued?.(token);
       setIntake(emptyIntake);
+      setProofFile(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to issue token";
       onError?.(message);
@@ -115,23 +141,9 @@ export function IssueTokenForm({
     }
   }
 
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <TicketPlus className="size-4" />
-          Issue token
-        </CardTitle>
-        <CardDescription>
-          Add a customer to the queue at a counter.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form onSubmit={(event) => void handleSubmit(onSubmit)(event)} noValidate className="space-y-4">
+  const form = (
+    <form onSubmit={(event) => void handleSubmit(onSubmit)(event)} noValidate className="space-y-4">
           {institutionError && <p role="alert" className="text-sm text-destructive">{institutionError}</p>}
-          <fieldset disabled={isSubmitting}>
-            <IntakeFields value={intake} onChange={setIntake} required={false} hospital={institution?.type?.trim().toLowerCase() === "hospital"} institutionName={institution?.name ?? "This institution"} />
-          </fieldset>
           <div className="space-y-2">
             <Label htmlFor="issue-counter">Counter</Label>
             <Select
@@ -203,12 +215,49 @@ export function IssueTokenForm({
             </Label>
           </div>
           <p id="issue-copy-hint" className="text-xs text-muted-foreground">Optional. Providing a phone alone does not request messaging. Delivery may fail.</p>
+          <fieldset disabled={isSubmitting} className="rounded-lg border bg-muted/20 p-3">
+            <IntakeFields value={intake} onChange={setIntake} required={false} hospital={isHospital} institutionName={institution?.name ?? "This institution"} />
+          </fieldset>
+          {isAccessibility && (
+            <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
+              <Label htmlFor="issue-proof">Accessibility proof (required)</Label>
+              <Input
+                id="issue-proof"
+                type="file"
+                accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                onChange={(event) => setProofFile(event.target.files?.[0] ?? null)}
+              />
+              <p className="text-xs text-muted-foreground">
+                PDF, JPG or PNG, max 5 MB. Staff must view the proof before approving priority.
+              </p>
+              {!proofFile && (
+                <p className="text-xs text-amber-600 dark:text-amber-400">
+                  Attach a file to issue an accessibility token.
+                </p>
+              )}
+            </div>
+          )}
           {copyResult && <p role="status" className="text-sm">{copyResult}</p>}
           <Button type="submit" className="w-full" disabled={isSubmitting || activeCounters.length === 0}>
             {isSubmitting ? "Issuing…" : "Issue token"}
           </Button>
         </form>
-      </CardContent>
+  );
+
+  if (bare) return form;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <TicketPlus className="size-4" />
+          Issue token
+        </CardTitle>
+        <CardDescription>
+          Add a customer to the queue at a counter.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>{form}</CardContent>
     </Card>
   );
 }

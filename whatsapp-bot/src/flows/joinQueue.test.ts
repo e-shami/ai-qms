@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UserSession } from '../whatsapp/session';
 import type { WhatsAppMessage } from '../whatsapp/types';
 
-const client = vi.hoisted(() => ({ sendInteractiveButtons: vi.fn(), sendText: vi.fn(), sendInteractiveList: vi.fn() }));
+const client = vi.hoisted(() => ({ sendInteractiveButtons: vi.fn(), sendText: vi.fn(), sendInteractiveList: vi.fn(), sendCtaUrl: vi.fn() }));
 vi.mock('../config', () => ({ getEnv: () => ({ BACKEND_API_URL: 'http://backend/api/v1', INTERNAL_API_KEY: 'test', PUBLIC_WEB_URL: 'https://qms.example' }) }));
 vi.mock('../whatsapp/client', () => ({ getWhatsAppClient: () => client }));
 vi.mock('../whatsapp/session', async (importOriginal) => ({
@@ -65,5 +65,49 @@ describe('public API contracts', () => {
     expect(client.sendText).toHaveBeenCalledWith('123', expect.stringContaining('Position: 1 ~0 min'));
     expect(client.sendText).toHaveBeenCalledWith('123', expect.stringContaining('?institution=7'));
     expect(updateSession).toHaveBeenCalledWith('123', { state: 'in_queue', data: { ...clearedIntake, tokenNumber: 'GEN-0042', tokenId: undefined, flow: undefined, step: undefined } });
+  });
+
+  const accessibleSession: UserSession = {
+    ...session,
+    state: 'awaiting_confirmation',
+    data: { step: 4, institutionId: '7', counterId: '8', customerCnic: '0123456789012', referralSource: 'website' },
+  };
+  const confirmMessage = {
+    type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: 'confirm_yes', title: 'Yes' } },
+  } as WhatsAppMessage;
+
+  it('opens the accessibility proof page with a tappable button', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      token_number: 'ACC-0007', position: 2, estimated_wait_min: 10, issued_at: '2026-09-15T10:00:00Z',
+      requested_priority: 'accessibility', priority_review: 'pending', effective_priority: 'normal',
+    }) }));
+    client.sendCtaUrl.mockResolvedValue({});
+
+    await processJoinQueueFlow('123', accessibleSession, 'confirm_yes', confirmMessage);
+
+    expect(client.sendCtaUrl).toHaveBeenCalledWith(
+      '123',
+      expect.stringContaining('Token: ACC-0007'),
+      'https://qms.example/proof-upload?token=ACC-0007&institution=7',
+      'Upload proof',
+      expect.stringContaining('Your token has been issued!'),
+      'Staff must view proof before approval.'
+    );
+    expect(client.sendText).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a text link when the proof button is rejected', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      token_number: 'ACC-0008', position: 1, estimated_wait_min: 5, issued_at: '2026-09-15T10:00:00Z',
+      requested_priority: 'accessibility', priority_review: 'pending', effective_priority: 'normal',
+    }) }));
+    client.sendCtaUrl.mockRejectedValue(new Error('CTA unsupported'));
+
+    await processJoinQueueFlow('123', accessibleSession, 'confirm_yes', confirmMessage);
+
+    expect(client.sendText).toHaveBeenCalledWith(
+      '123',
+      expect.stringContaining('Proof upload: https://qms.example/proof-upload?token=ACC-0008&institution=7')
+    );
   });
 });

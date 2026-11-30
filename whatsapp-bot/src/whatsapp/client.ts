@@ -129,6 +129,35 @@ class WhatsAppClient {
     });
   }
 
+  /**
+   * Message with a single call-to-action URL button. Used to open the proof
+   * upload page in the browser directly from the chat.
+   */
+  async sendCtaUrl(
+    to: string,
+    bodyText: string,
+    url: string,
+    displayText: string,
+    headerText?: string,
+    footerText?: string
+  ): Promise<WhatsAppApiResponse> {
+    if (!/^https?:\/\//i.test(url)) throw new Error('CTA URL must start with http:// or https://');
+    return this.sendMessage({
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'cta_url',
+        ...(headerText ? { header: { type: 'text', text: headerText.slice(0, 60) } } : {}),
+        body: { text: bodyText.slice(0, 1024) },
+        ...(footerText ? { footer: { text: footerText.slice(0, 60) } } : {}),
+        action: {
+          name: 'cta_url',
+          parameters: { display_text: displayText.slice(0, 20), url: url.slice(0, 2000) },
+        },
+      },
+    });
+  }
+
   async markAsRead(messageId: string): Promise<void> {
     await this.client.post(`/${this.phoneNumberId}/messages`, {
       messaging_product: 'whatsapp',

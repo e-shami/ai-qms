@@ -65,3 +65,12 @@ class Token(Base):
     institution: Mapped["Institution"] = relationship()
     counter: Mapped["Counter"] = relationship()
     served_by: Mapped["Personnel"] = relationship()
+    priority_proof_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True
+    )
+    priority_proof_viewed_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    priority_proof_viewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

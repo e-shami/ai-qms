@@ -89,6 +89,9 @@ export interface Token {
   position: number | null;
   served_by_name: string | null;
   eta_min: number | null;
+  priority_proof_id: string | null;
+  priority_proof_viewed_by: number | null;
+  priority_proof_viewed_at: string | null;
 }
 
 export interface TokenPage {

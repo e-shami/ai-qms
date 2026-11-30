@@ -49,3 +49,4 @@ docker-compose.prod.yml
 scripts/
 .github/*
 !.github/workflows/
+secondary_model/

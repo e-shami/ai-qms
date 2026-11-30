@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { ArrowLeft, ArrowRight, MessageCircle, Printer, Search, Ticket } from "lucide-react";
+import { ArrowLeft, ArrowRight, MessageCircle, Printer, Search, Ticket, Upload } from "lucide-react";
 import toast from "react-hot-toast";
 
 import { Alert } from "@/components/ui/alert";
@@ -170,6 +170,21 @@ export default function JoinPage() {
             )}
             {issued.notification?.status === "unavailable" && (
               <p role="status" className="text-sm">Your token is issued, but WhatsApp copies are unavailable. Keep this ticket; do not create another token for delivery.</p>
+            )}
+            {issued.requested_priority === "accessibility" && issued.priority_review === "pending" && (
+              <div className="space-y-2 rounded-lg border bg-muted/40 p-3 text-left">
+                <p className="text-sm font-medium">Accessibility proof required</p>
+                <p className="text-xs text-muted-foreground">
+                  Staff cannot approve priority until proof is uploaded and reviewed.
+                </p>
+                <Button
+                  className="w-full"
+                  render={<Link href={`/proof-upload?token=${encodeURIComponent(issued.token_number)}&institution=${selectedInstitution.id}`} />}
+                >
+                  <Upload />
+                  Upload proof
+                </Button>
+              </div>
             )}
             <div className="flex gap-2">
               <Button variant="outline" className="flex-1" render={<Link href={ticketUrl} />}>

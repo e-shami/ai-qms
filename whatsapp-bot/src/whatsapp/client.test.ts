@@ -29,4 +29,16 @@ describe('Meta payload limits', () => {
     expect(actual).toEqual(rows);
     expect(send.mock.calls.every(call => call[4][0].rows.length <= 10)).toBe(true);
   });
+  it('sends a cta_url button and bounds the body without altering the url', async () => {
+    const send = vi.spyOn(client, 'sendMessage').mockResolvedValue({} as never);
+    const url = 'https://qms.example/proof-upload?token=ACC-0007&institution=7';
+    await client.sendCtaUrl('test', 'b'.repeat(1200), url, 'Upload proof', 'Header', 'Footer');
+    const interactive = send.mock.calls[0][0].interactive!;
+    expect(interactive.type).toBe('cta_url');
+    expect(interactive.body.text.length).toBe(1024);
+    expect(interactive.action).toEqual({ name: 'cta_url', parameters: { display_text: 'Upload proof', url } });
+  });
+  it('rejects unsafe cta_url schemes', async () => {
+    await expect(client.sendCtaUrl('test', 'Body', 'javascript:alert(1)', 'Open')).rejects.toThrow();
+  });
 });

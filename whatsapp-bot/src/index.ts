@@ -3,7 +3,7 @@ import { verifyWebhook } from './webhook/verify';
 import { handleWebhook } from './webhook/handler';
 import { verifySignature } from './webhook/signature';
 import { validateEnv, getEnv } from './config';
-import { cleanupExpiredSessions } from './whatsapp/session';
+import { checkSessionStore, cleanupExpiredSessions } from './whatsapp/session';
 import { getWhatsAppClient, resetWhatsAppClient } from './whatsapp/client';
 
 validateEnv();
@@ -34,6 +34,17 @@ const server = app.listen(env.PORT, '0.0.0.0', () => {
   console.log(`🚀 WhatsApp Bot listening on port ${env.PORT}`);
   console.log(`📱 Webhook endpoint: https://<your-domain>/webhook`);
   console.log(`🔍 Health check: http://localhost:${env.PORT}/health`);
+
+  void checkSessionStore().then((store) => {
+    if (store === 'redis') {
+      console.log('🗄️  Session store: Upstash Redis');
+    } else {
+      console.warn(
+        '🗄️  Session store: in-memory (Upstash Redis unreachable). ' +
+          'Sessions work, but they are lost on restart and not shared between replicas.'
+      );
+    }
+  });
 });
 
 const cleanupInterval = setInterval(async () => {
@@ -43,7 +54,7 @@ const cleanupInterval = setInterval(async () => {
       console.log(`🧹 Cleaned ${cleaned} expired sessions`);
     }
   } catch (error) {
-    console.error('Session cleanup failed');
+    console.error('Session cleanup failed:', error instanceof Error ? error.message : error);
   }
 }, env.SESSION_CLEANUP_INTERVAL_MS);
 
